@@ -1,3 +1,4 @@
+import secrets
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -18,6 +19,7 @@ from .models import (
     Song,
     User,
     UserPreference,
+    UserSongScore,
 )
 from .recommendations import rank_songs, update_score
 from .schemas import (
@@ -303,6 +305,121 @@ def create_playlist(payload: PlaylistRequest, user: User = Depends(current_user)
     return {"id": playlist.id, "name": playlist.name, "visibility": playlist.visibility}
 
 
+DEMO_LISTENERS = (
+    ("Avery", "demo-avery@example.invalid", (2, 7, 9)),
+    ("Milo", "demo-milo@example.invalid", (4, 5, 6)),
+    ("Noor", "demo-noor@example.invalid", (0, 1, 3)),
+    ("Theo", "demo-theo@example.invalid", (8, 10, 11)),
+)
+
+
+def ensure_demo_listeners(db: Session) -> list[User]:
+    songs = list(db.scalars(select(Song).where(Song.enabled == True).order_by(Song.id)))
+    if not songs:
+        raise HTTPException(status_code=503, detail="No songs are available for the demo group")
+
+    demo_members = []
+    for display_name, email, song_indexes in DEMO_LISTENERS:
+        member = db.scalar(select(User).where(User.email == email))
+        if not member:
+            member = User(
+                display_name=display_name,
+                email=email,
+                password_hash=hash_password(secrets.token_urlsafe(32)),
+            )
+            db.add(member)
+            db.flush()
+
+        favorite_songs = [songs[index] for index in song_indexes if index < len(songs)]
+        favorite_ids = [song.id for song in favorite_songs]
+        preference = db.get(UserPreference, member.id)
+        if not preference:
+            preference = UserPreference(user_id=member.id)
+            db.add(preference)
+        preference.favorite_genres = ["Classical"]
+        preference.preferred_languages = ["Instrumental"]
+        preference.favorite_song_ids = favorite_ids
+        preference.onboarding_complete = True
+
+        has_history = db.scalar(
+            select(ListeningEvent.id).where(ListeningEvent.user_id == member.id).limit(1)
+        )
+        if not has_history:
+            for position, song in enumerate(favorite_songs):
+                db.add(
+                    ListeningEvent(
+                        user_id=member.id,
+                        song_id=song.id,
+                        event_type="like" if position == 0 else "completed",
+                        played_ms=song.duration_ms,
+                    )
+                )
+                db.add(
+                    UserSongScore(
+                        user_id=member.id,
+                        song_id=song.id,
+                        score=3.0 if position == 0 else 2.0,
+                    )
+                )
+        demo_members.append(member)
+
+    db.flush()
+    return demo_members
+
+
+def group_summary(group: Group, db: Session) -> dict:
+    members = []
+    memberships = db.scalars(
+        select(GroupMember).where(GroupMember.group_id == group.id).order_by(GroupMember.joined_at)
+    )
+    for membership in memberships:
+        member = db.get(User, membership.user_id)
+        if not member:
+            continue
+        preference = db.get(UserPreference, member.id)
+        favorite_songs = [
+            {"id": song.id, "title": song.title}
+            for song_id in (preference.favorite_song_ids or [] if preference else [])
+            if (song := db.get(Song, song_id))
+        ]
+        listening_count = len(
+            list(db.scalars(select(ListeningEvent.id).where(ListeningEvent.user_id == member.id)))
+        )
+        members.append({
+            "id": member.id,
+            "display_name": member.display_name,
+            "role": membership.role,
+            "favorite_songs": favorite_songs,
+            "listening_count": listening_count,
+        })
+    return {"id": group.id, "name": group.name, "members": members}
+
+
+@app.get("/groups")
+def list_groups(user: User = Depends(current_user), db: Session = Depends(get_db)) -> list[dict]:
+    memberships = db.scalars(select(GroupMember).where(GroupMember.user_id == user.id))
+    groups = [db.get(Group, membership.group_id) for membership in memberships]
+    return [group_summary(group, db) for group in groups if group]
+
+
+@app.post("/groups/demo")
+def create_demo_group(
+    payload: GroupRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    demo_members = ensure_demo_listeners(db)
+    group = Group(name=payload.name.strip(), created_by=user.id)
+    db.add(group)
+    db.flush()
+    db.add(GroupMember(group_id=group.id, user_id=user.id, role="owner"))
+    for member in demo_members:
+        db.add(GroupMember(group_id=group.id, user_id=member.id, role="member"))
+    db.commit()
+    db.refresh(group)
+    return group_summary(group, db)
+
+
 @app.post("/groups")
 def create_group(payload: GroupRequest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     group = Group(name=payload.name, created_by=user.id)
@@ -319,8 +436,8 @@ def group_recommendations(group_id: int, user: User = Depends(current_user), db:
     if not group:
         raise HTTPException(status_code=404, detail="Group not found")
     member_ids = [row.user_id for row in db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))]
-    if not member_ids:
-        return []
+    if user.id not in member_ids:
+        raise HTTPException(status_code=403, detail="You are not a member of this group")
     member_lists = [rank_songs(db, member_id, 20) for member_id in member_ids]
     totals: dict[int, float] = {}
     for results in member_lists:
@@ -330,6 +447,89 @@ def group_recommendations(group_id: int, user: User = Depends(current_user), db:
     top_ids = sorted(totals, key=lambda sid: totals[sid], reverse=True)[:10]
     by_id = {item["song"]["id"]: item for results in member_lists for item in results}
     return [by_id[sid] for sid in top_ids]
+
+
+@app.get("/groups/{group_id}/recommendations")
+def recommend_for_group_member(
+    group_id: int,
+    recipient_id: int = Query(gt=0),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    group = db.get(Group, group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+
+    member_ids = [row.user_id for row in db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))]
+    if user.id not in member_ids:
+        raise HTTPException(status_code=403, detail="You are not a member of this group")
+    if recipient_id not in member_ids:
+        raise HTTPException(status_code=404, detail="Recipient is not a member of this group")
+
+    recipient = db.get(User, recipient_id)
+    if not recipient:
+        raise HTTPException(status_code=404, detail="Recipient not found")
+
+    recipient_history = set(
+        db.scalars(select(ListeningEvent.song_id).where(ListeningEvent.user_id == recipient_id))
+    )
+    peer_ids = [member_id for member_id in member_ids if member_id != recipient_id]
+    peer_signals: dict[int, float] = {}
+    peer_sources: dict[int, set[int]] = {}
+    event_weights = {"like": 1.0, "save": 0.9, "completed": 0.8, "replay": 0.75, "play": 0.35}
+
+    for peer_id in peer_ids:
+        member_signals: dict[int, float] = {}
+        for score in db.scalars(select(UserSongScore).where(UserSongScore.user_id == peer_id)):
+            if score.score > 0:
+                member_signals[score.song_id] = min(score.score / 3.0, 1.0)
+        for event in db.scalars(select(ListeningEvent).where(ListeningEvent.user_id == peer_id)):
+            weight = event_weights.get(event.event_type, 0.0)
+            if weight:
+                member_signals[event.song_id] = max(member_signals.get(event.song_id, 0.0), weight)
+        for song_id, affinity in member_signals.items():
+            if song_id in recipient_history:
+                continue
+            peer_signals[song_id] = peer_signals.get(song_id, 0.0) + affinity
+            peer_sources.setdefault(song_id, set()).add(peer_id)
+
+    personal_scores = {
+        item["song"]["id"]: item["score"]
+        for item in rank_songs(db, recipient_id, 50)
+    }
+    candidates = []
+    for song_id, affinity in peer_signals.items():
+        song = db.get(Song, song_id)
+        if not song or not song.enabled:
+            continue
+        sources = peer_sources[song_id]
+        consensus = len(sources) / max(len(peer_ids), 1)
+        average_affinity = affinity / len(sources)
+        personal_score = max(0.0, min(personal_scores.get(song_id, 0.0), 1.0))
+        score = 0.65 * consensus + 0.25 * average_affinity + 0.10 * personal_score
+        candidates.append((score, song, sources))
+
+    if not candidates:
+        raise HTTPException(
+            status_code=409,
+            detail="There are no unlistened songs with positive group listening signals yet",
+        )
+
+    score, song, source_ids = max(candidates, key=lambda candidate: candidate[0])
+    member_names = {
+        member.id: member.display_name
+        for member in db.scalars(select(User).where(User.id.in_(source_ids)))
+    }
+    return {
+        "group_id": group_id,
+        "recipient": {"id": recipient.id, "display_name": recipient.display_name},
+        "recommendation": {
+            "song": song_public(song),
+            "score": round(score, 4),
+            "suggested_by": [member_names[member_id] for member_id in peer_ids if member_id in source_ids],
+            "explanation": ["Chosen from other group members' likes and listening history"],
+        },
+    }
 
 
 @app.get("/discovery")

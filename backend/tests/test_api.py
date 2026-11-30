@@ -72,3 +72,53 @@ def test_mood_ranking_changes_with_mood():
     relaxed = client.post("/mood/recommend", headers=headers, json={"mood": "relaxed", "limit": 10})
     assert energetic.status_code == 200
     assert relaxed.status_code == 200
+
+
+def test_demo_group_recommends_a_song_for_one_member():
+    registration = client.post(
+        "/auth/register",
+        json={"display_name": "Circle Owner", "email": "circle-owner@example.com", "password": "strong-password"},
+    )
+    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+
+    created = client.post("/groups/demo", headers=headers, json={"name": "Taste Circle"})
+    assert created.status_code == 200
+    group = created.json()
+    assert len(group["members"]) == 5
+    demo_members = [member for member in group["members"] if member["id"] != registration.json()["user"]["id"]]
+    assert len(demo_members) == 4
+    assert all(member["listening_count"] >= 3 for member in demo_members)
+    assert len({tuple(song["id"] for song in member["favorite_songs"]) for member in demo_members}) == 4
+
+    result = client.get(
+        f"/groups/{group['id']}/recommendations?recipient_id={registration.json()['user']['id']}",
+        headers=headers,
+    )
+    assert result.status_code == 200
+    recommendation = result.json()["recommendation"]
+    assert result.json()["recipient"]["id"] == registration.json()["user"]["id"]
+    assert recommendation["song"]["playback_url"]
+    assert recommendation["suggested_by"]
+
+    demo_recipient = demo_members[0]
+    demo_result = client.get(
+        f"/groups/{group['id']}/recommendations?recipient_id={demo_recipient['id']}",
+        headers=headers,
+    )
+    assert demo_result.status_code == 200
+    demo_recommendation = demo_result.json()["recommendation"]
+    assert demo_recommendation["song"]["id"] not in {
+        song["id"] for song in demo_recipient["favorite_songs"]
+    }
+    assert demo_recipient["display_name"] not in demo_recommendation["suggested_by"]
+
+    other_user = client.post(
+        "/auth/register",
+        json={"display_name": "Other Listener", "email": "other-listener@example.com", "password": "strong-password"},
+    )
+    other_headers = {"Authorization": f"Bearer {other_user.json()['access_token']}"}
+    forbidden = client.get(
+        f"/groups/{group['id']}/recommendations?recipient_id={registration.json()['user']['id']}",
+        headers=other_headers,
+    )
+    assert forbidden.status_code == 403

@@ -53,6 +53,10 @@ The demo catalog streams twelve Chopin piano recordings from Wikimedia Commons. 
 - [Prelude, Op. 28 No. 11](https://commons.wikimedia.org/wiki/File:Prelude_Op._28_no._11.mp3)
 - [Prelude, Op. 28 No. 12](https://commons.wikimedia.org/wiki/File:Prelude_Op._28_no._12.mp3)
 
+### Group recommendations
+
+Sign in, open **Groups**, and create a demo group to add four sample listeners to your account. Each sample listener has a different listening history. Select any member as the recipient to recommend one song they have not heard yet, using the other members' positive listening signals. Only group members can view recommendations for that group.
+
 ## Environment
 
 The backend accepts these optional environment variables:

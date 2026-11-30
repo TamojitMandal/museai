@@ -31,6 +31,12 @@ function formatDuration(ms) {
 function App() {
   const [catalog, setCatalog] = useState([]);
   const [recommendations, setRecommendations] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [recipientId, setRecipientId] = useState("");
+  const [groupRecommendation, setGroupRecommendation] = useState(null);
+  const [groupError, setGroupError] = useState("");
+  const [groupBusy, setGroupBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [activeNav, setActiveNav] = useState("Home");
   const [current, setCurrent] = useState(null);
@@ -70,10 +76,93 @@ function App() {
     if (response.ok) setRecommendations(await response.json());
   }
 
+  async function loadGroups() {
+    if (!token) return;
+    setGroupBusy(true);
+    setGroupError("");
+    try {
+      const response = await fetch(`${API}/groups`, { headers });
+      const data = await response.json();
+      if (!response.ok) {
+        setGroupError(data.detail || "Unable to load groups");
+        return;
+      }
+      setGroups(data);
+      const selected = data.find((group) => group.id === Number(selectedGroupId)) || data[0];
+      if (selected) {
+        setSelectedGroupId(String(selected.id));
+        setRecipientId(String(
+          selected.members.find((member) => member.id === user?.id)?.id
+          || selected.members[0]?.id
+          || "",
+        ));
+      }
+    } catch {
+      setGroupError("Unable to reach the groups service");
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
+  async function createDemoGroup() {
+    if (!token) {
+      setAuthOpen(true);
+      return;
+    }
+    setGroupBusy(true);
+    setGroupError("");
+    try {
+      const response = await fetch(`${API}/groups/demo`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "My Listening Circle" }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setGroupError(data.detail || "Unable to create the demo group");
+        return;
+      }
+      setGroups((items) => [data, ...items]);
+      setSelectedGroupId(String(data.id));
+      setRecipientId(String(data.members.find((member) => member.id === user?.id)?.id || ""));
+      setGroupRecommendation(null);
+    } catch {
+      setGroupError("Unable to reach the groups service");
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
+  async function recommendForRecipient() {
+    if (!selectedGroupId || !recipientId) return;
+    setGroupBusy(true);
+    setGroupError("");
+    try {
+      const response = await fetch(
+        `${API}/groups/${selectedGroupId}/recommendations?recipient_id=${encodeURIComponent(recipientId)}`,
+        { headers },
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        setGroupError(data.detail || "Unable to create a recommendation");
+        return;
+      }
+      setGroupRecommendation(data);
+    } catch {
+      setGroupError("Unable to reach the groups service");
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
   useEffect(() => {
     loadCatalog();
     loadRecommendations();
   }, []);
+
+  useEffect(() => {
+    if (activeNav === "Groups" && token) loadGroups();
+  }, [activeNav, token]);
 
   async function search(value) {
     setQuery(value);
@@ -208,6 +297,7 @@ function App() {
 
   const featured = recommendations[0]?.song || catalog[0];
   const visibleCatalog = catalog.slice(0, 6);
+  const selectedGroup = groups.find((group) => group.id === Number(selectedGroupId));
 
   return (
     <div className="app-shell">
@@ -261,7 +351,114 @@ function App() {
           <button className="bell" aria-label="Notifications"><Bell size={19} /><span /></button>
         </header>
 
-        {activeNav === "Mood Studio" ? (
+        {activeNav === "Groups" ? (
+          <section className="page groups-page">
+            <p className="eyebrow">LISTEN TOGETHER</p>
+            <h1>Group recommendations</h1>
+            <p className="group-intro">Create a five-person circle and discover a track one listener might love, based on everyone else's listening taste.</p>
+            {groupError && <p className="group-error">{groupError}</p>}
+            {!user ? (
+              <div className="group-panel group-sign-in">
+                <h2>Sign in to start a listening circle</h2>
+                <p>Your circle will include four demo listeners with distinct music histories.</p>
+                <button className="play-primary" onClick={() => setAuthOpen(true)}>Sign in</button>
+              </div>
+            ) : (
+              <>
+                <div className="group-toolbar">
+                  <div>
+                    <h2>Your listening groups</h2>
+                    <p>Create a demo group with four sample listeners and your account.</p>
+                  </div>
+                  <button className="play-primary" disabled={groupBusy} onClick={createDemoGroup}>
+                    {groupBusy ? "Working..." : "Create demo group"}
+                  </button>
+                </div>
+                {groupBusy && groups.length === 0 && <p className="group-hint">Loading groups...</p>}
+                {!groupBusy && groups.length === 0 && (
+                  <div className="group-panel group-empty">
+                    <Users size={26} />
+                    <h2>No listening groups yet</h2>
+                    <p>Create a demo group to explore recommendations between five listeners.</p>
+                  </div>
+                )}
+                {groups.length > 0 && (
+                  <div className="group-layout">
+                    <div className="group-panel group-list">
+                      <h2>Groups</h2>
+                      {groups.map((group) => (
+                        <button
+                          key={group.id}
+                          className={`group-option ${String(group.id) === selectedGroupId ? "selected" : ""}`}
+                          onClick={() => {
+                            setSelectedGroupId(String(group.id));
+                            setRecipientId(String(group.members.find((member) => member.id === user.id)?.id || group.members[0]?.id || ""));
+                            setGroupRecommendation(null);
+                          }}
+                        >
+                          <strong>{group.name}</strong>
+                          <span>{group.members.length} members</span>
+                        </button>
+                      ))}
+                    </div>
+                    {selectedGroup && (
+                      <div className="group-panel group-detail">
+                        <div className="group-heading">
+                          <div>
+                            <h2>{selectedGroup.name}</h2>
+                            <p>{selectedGroup.members.length} listeners sharing their taste</p>
+                          </div>
+                        </div>
+                        <div className="member-grid">
+                          {selectedGroup.members.map((member) => (
+                            <article className="member-card" key={member.id}>
+                              <span className="group-avatar">{member.display_name.charAt(0).toUpperCase()}</span>
+                              <div className="member-name">
+                                <strong>{member.display_name}{member.id === user.id ? " (you)" : ""}</strong>
+                                <small>{member.listening_count} listening signals</small>
+                              </div>
+                              <p>{member.favorite_songs.map((song) => song.title).join(" · ") || "Taste is still developing"}</p>
+                            </article>
+                          ))}
+                        </div>
+                        <div className="group-recommend-controls">
+                          <label>
+                            Recommend one song for
+                            <select value={recipientId} onChange={(event) => {
+                              setRecipientId(event.target.value);
+                              setGroupRecommendation(null);
+                            }}>
+                              {selectedGroup.members.map((member) => (
+                                <option key={member.id} value={member.id}>{member.display_name}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <button className="play-primary" disabled={groupBusy || !recipientId} onClick={recommendForRecipient}>
+                            {groupBusy ? "Finding a match..." : "Recommend from group taste"}
+                          </button>
+                        </div>
+                        {groupRecommendation && (
+                          <div className="group-recommend-result">
+                            <div>
+                              <p className="eyebrow">A PICK FOR {groupRecommendation.recipient.display_name.toUpperCase()}</p>
+                              <p>Suggested by {groupRecommendation.recommendation.suggested_by.join(", ")}</p>
+                            </div>
+                            <TrackCard
+                              item={groupRecommendation.recommendation}
+                              liked={liked.includes(groupRecommendation.recommendation.song.id)}
+                              onPlay={() => playSong(groupRecommendation.recommendation.song)}
+                              onLike={() => toggleLike(groupRecommendation.recommendation.song)}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        ) : activeNav === "Mood Studio" ? (
           <section className="page mood-page">
             <p className="eyebrow">MOOD STUDIO</p>
             <h1>How do you want to feel?</h1>
