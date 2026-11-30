@@ -1,0 +1,443 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Bell,
+  ChevronLeft,
+  ChevronRight,
+  Heart,
+  Home,
+  Library,
+  ListMusic,
+  Pause,
+  Play,
+  Repeat2,
+  Search,
+  SkipBack,
+  SkipForward,
+  Sparkles,
+  Users,
+  Volume2,
+  X,
+} from "lucide-react";
+import "./styles.css";
+
+const API = "";
+
+function formatDuration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function App() {
+  const [catalog, setCatalog] = useState([]);
+  const [recommendations, setRecommendations] = useState([]);
+  const [query, setQuery] = useState("");
+  const [activeNav, setActiveNav] = useState("Home");
+  const [current, setCurrent] = useState(null);
+  const [playing, setPlaying] = useState(false);
+  const [progress, setProgress] = useState(24);
+  const [durationMs, setDurationMs] = useState(0);
+  const [repeatEnabled, setRepeatEnabled] = useState(false);
+  const [volume, setVolume] = useState(0.72);
+  const [liked, setLiked] = useState([]);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authMode, setAuthMode] = useState("login");
+  const [authError, setAuthError] = useState("");
+  const [user, setUser] = useState(() => JSON.parse(localStorage.getItem("museai_user") || "null"));
+  const [mood, setMood] = useState(null);
+  const [toast, setToast] = useState("");
+  const audioRef = useRef(null);
+
+  const token = localStorage.getItem("museai_token");
+  const headers = useMemo(() => ({
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  }), [token]);
+
+  async function loadCatalog() {
+    const response = await fetch(`${API}/songs?limit=12`);
+    if (response.ok) setCatalog(await response.json());
+  }
+
+  async function loadRecommendations(selectedMood = mood) {
+    if (!token) {
+      const response = await fetch(`${API}/songs?limit=10`);
+      if (response.ok) setRecommendations((await response.json()).map((song) => ({ song, score: 0.75, explanation: ["Seeded catalog track"] })));
+      return;
+    }
+    const suffix = selectedMood ? `&mood=${selectedMood}` : "";
+    const response = await fetch(`${API}/recommendations?limit=10${suffix}`, { headers });
+    if (response.ok) setRecommendations(await response.json());
+  }
+
+  useEffect(() => {
+    loadCatalog();
+    loadRecommendations();
+  }, []);
+
+  async function search(value) {
+    setQuery(value);
+    if (!value.trim()) return loadCatalog();
+    const response = await fetch(`${API}/discovery?q=${encodeURIComponent(value)}&limit=12`);
+    if (response.ok) setCatalog(await response.json());
+  }
+
+  function playSong(song) {
+    if (!song.playback_url) {
+      setToast("Audio is not available for this track");
+      return;
+    }
+    const audio = audioRef.current;
+    audio.pause();
+    audio.src = song.playback_url;
+    audio.currentTime = 0;
+    audio.volume = volume;
+    setCurrent(song);
+    setProgress(0);
+    setDurationMs(song.duration_ms);
+    setToast("");
+    setPlaying(true);
+    audio.play().catch(() => {
+      setPlaying(false);
+      setToast("Unable to play this track. Check your internet connection.");
+    });
+  }
+
+  function changeTrack(direction) {
+    const queue = recommendations.length ? recommendations.map((item) => item.song) : catalog;
+    if (!queue.length) return;
+    const currentIndex = queue.findIndex((song) => song.id === current?.id);
+    const nextIndex = currentIndex < 0
+      ? 0
+      : (currentIndex + direction + queue.length) % queue.length;
+    playSong(queue[nextIndex]);
+  }
+
+  function togglePlayback() {
+    const audio = audioRef.current;
+    if (!audio || !current) return;
+    if (audio.paused) {
+      audio.play().catch(() => {
+        setPlaying(false);
+        setToast("Unable to play this track. Check your internet connection.");
+      });
+    } else {
+      audio.pause();
+    }
+  }
+
+  function seek(event) {
+    const value = Number(event.target.value);
+    setProgress(value);
+    const audio = audioRef.current;
+    if (audio && Number.isFinite(audio.duration)) {
+      audio.currentTime = audio.duration * value / 100;
+    }
+  }
+
+  function handleTrackEnded() {
+    if (repeatEnabled) {
+      const audio = audioRef.current;
+      audio.currentTime = 0;
+      audio.play().catch(() => {
+        setPlaying(false);
+        setToast("Unable to replay this track.");
+      });
+      return;
+    }
+    changeTrack(1);
+  }
+
+  async function toggleLike(song) {
+    const isLiked = liked.includes(song.id);
+    setLiked((items) => isLiked ? items.filter((id) => id !== song.id) : [...items, song.id]);
+    if (token) {
+      await fetch(`${API}/feedback`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ song_id: song.id, event_type: isLiked ? "dislike" : "like", played_ms: 0 }),
+      });
+    }
+  }
+
+  async function handleMood(nextMood) {
+    setMood(nextMood);
+    if (token) {
+      const response = await fetch(`${API}/mood/recommend`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mood: nextMood, limit: 10 }),
+      });
+      if (response.ok) setRecommendations(await response.json());
+    } else {
+      setAuthOpen(true);
+    }
+  }
+
+  async function submitAuth(event) {
+    event.preventDefault();
+    setAuthError("");
+    const form = new FormData(event.currentTarget);
+    const email = form.get("email");
+    const password = form.get("password");
+    const display_name = form.get("name") || email.split("@")[0];
+    const body = authMode === "login" ? { email, password } : { display_name, email, password };
+    const response = await fetch(`${API}/auth/${authMode}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      setAuthError(data.detail || "Unable to continue");
+      return;
+    }
+    localStorage.setItem("museai_token", data.access_token);
+    localStorage.setItem("museai_user", JSON.stringify(data.user));
+    setUser(data.user);
+    setAuthOpen(false);
+    setToast(`Welcome, ${data.user.display_name}`);
+    window.location.reload();
+  }
+
+  function logout() {
+    localStorage.removeItem("museai_token");
+    localStorage.removeItem("museai_user");
+    setUser(null);
+  }
+
+  const featured = recommendations[0]?.song || catalog[0];
+  const visibleCatalog = catalog.slice(0, 6);
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <button className="brand" onClick={() => setActiveNav("Home")} aria-label="MUSEAI home">
+          <span className="brand-mark"><span /></span>
+          <span>MUSEAI</span>
+        </button>
+
+        <nav className="main-nav" aria-label="Primary">
+          {[
+            ["Home", Home],
+            ["Search", Search],
+            ["Mood Studio", Sparkles],
+            ["Library", Library],
+            ["Groups", Users],
+          ].map(([label, Icon]) => (
+            <button key={label} className={activeNav === label ? "active" : ""} onClick={() => setActiveNav(label)}>
+              <Icon size={20} strokeWidth={1.8} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-bottom">
+          {user ? (
+            <button className="profile-chip" onClick={logout} title="Sign out">
+              <span className="avatar">{user.display_name.charAt(0).toUpperCase()}</span>
+              <span>
+                <strong>{user.display_name}</strong>
+                <small>Listener</small>
+              </span>
+            </button>
+          ) : (
+            <button className="sign-in" onClick={() => setAuthOpen(true)}>Sign in</button>
+          )}
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <header className="topbar">
+          <div className="history-controls">
+            <button aria-label="Go back"><ChevronLeft size={18} /></button>
+            <button aria-label="Go forward"><ChevronRight size={18} /></button>
+          </div>
+          <label className="search-box">
+            <Search size={17} />
+            <input value={query} onChange={(event) => search(event.target.value)} placeholder="Search songs, artists, genres..." />
+            {query && <button onClick={() => { setQuery(""); loadCatalog(); }} aria-label="Clear search"><X size={15} /></button>}
+          </label>
+          <button className="bell" aria-label="Notifications"><Bell size={19} /><span /></button>
+        </header>
+
+        {activeNav === "Mood Studio" ? (
+          <section className="page mood-page">
+            <p className="eyebrow">MOOD STUDIO</p>
+            <h1>How do you want to feel?</h1>
+            <div className="mood-grid">
+              {[
+                ["energetic", "High energy", "Electric", "linear-gradient(135deg,#ff7a50,#d946ef)"],
+                ["relaxed", "Slow down", "Peaceful", "linear-gradient(135deg,#4ea5ff,#8be0cb)"],
+                ["focus", "Find your flow", "Deep work", "linear-gradient(135deg,#6277eb,#8ac1ff)"],
+                ["romantic", "Lean into feeling", "Warm", "linear-gradient(135deg,#ee79a8,#ffc1a6)"],
+              ].map(([id, title, subtitle, background]) => (
+                <button key={id} className={`mood-card ${mood === id ? "selected" : ""}`} style={{ background }} onClick={() => handleMood(id)}>
+                  <span>{subtitle}</span>
+                  <strong>{title}</strong>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : (
+          <section className="page">
+            <div className="greeting-row">
+              <div>
+                <p className="eyebrow">MADE FOR YOU</p>
+                <h1>{user ? `Good evening, ${user.display_name}` : "Find your next feeling"}</h1>
+              </div>
+              <button className="weekly" onClick={() => setActiveNav("Taste")}>Weekly mix <ChevronRight size={15} /></button>
+            </div>
+
+            {featured && (
+              <article className="hero-card">
+                <div className="hero-copy">
+                  <span className="hero-label"><Sparkles size={14} /> TODAY'S DISCOVERY</span>
+                  <h2>{featured.title}</h2>
+                  <p>{featured.artist} · {featured.genre}</p>
+                  <div className="hero-actions">
+                    <button className="play-primary" onClick={() => playSong(featured)}><Play size={18} fill="currentColor" /> Play now</button>
+                    <button className="heart-round" onClick={() => toggleLike(featured)} aria-label="Like track">
+                      <Heart size={19} fill={liked.includes(featured.id) ? "currentColor" : "none"} />
+                    </button>
+                  </div>
+                </div>
+                <div className="hero-art">
+                  <img src={featured.cover_url} alt="" />
+                  <div className="orb orb-one" />
+                  <div className="orb orb-two" />
+                </div>
+              </article>
+            )}
+
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">TUNE INTO YOU</p>
+                <h2>Recommended for you</h2>
+              </div>
+              <button onClick={() => loadRecommendations()}>View all <ChevronRight size={16} /></button>
+            </div>
+
+            <div className="track-grid">
+              {(recommendations.length ? recommendations : visibleCatalog.map((song) => ({ song, score: 0.7, explanation: [] }))).slice(0, 6).map((item) => (
+                <TrackCard
+                  key={item.song.id}
+                  item={item}
+                  liked={liked.includes(item.song.id)}
+                  onPlay={() => playSong(item.song)}
+                  onLike={() => toggleLike(item.song)}
+                />
+              ))}
+            </div>
+
+            {activeNav === "Library" && (
+              <div className="library-panel">
+                <h2>Your library</h2>
+                <p>{liked.length} liked tracks</p>
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+
+      <audio
+        ref={audioRef}
+        preload="none"
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onTimeUpdate={(event) => {
+          const audio = event.currentTarget;
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            setProgress(audio.currentTime / audio.duration * 100);
+            setDurationMs(audio.duration * 1000);
+          }
+        }}
+        onLoadedMetadata={(event) => setDurationMs(event.currentTarget.duration * 1000)}
+        onEnded={handleTrackEnded}
+        onError={() => {
+          setPlaying(false);
+          setToast("Unable to load this track. Check your internet connection.");
+        }}
+        style={{ display: "none" }}
+      />
+
+      <footer className="player-bar">
+        {current ? (
+          <>
+            <div className="now-playing">
+              <img src={current.cover_url} alt="" />
+              <div><strong>{current.title}</strong><span>{current.artist}</span></div>
+              <button className={liked.includes(current.id) ? "liked" : ""} onClick={() => toggleLike(current)} aria-label="Like"><Heart size={17} fill={liked.includes(current.id) ? "currentColor" : "none"} /></button>
+            </div>
+            <div className="player-controls">
+              <div className="control-buttons">
+                <button aria-label="Previous" onClick={() => changeTrack(-1)}><SkipBack size={18} /></button>
+                <button className="play-pause" aria-label={playing ? "Pause" : "Play"} onClick={togglePlayback}>
+                  {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
+                </button>
+                <button aria-label="Next" onClick={() => changeTrack(1)}><SkipForward size={18} /></button>
+                <button
+                  aria-label={repeatEnabled ? "Disable repeat" : "Enable repeat"}
+                  aria-pressed={repeatEnabled}
+                  className={repeatEnabled ? "repeat-active" : ""}
+                  onClick={() => setRepeatEnabled(!repeatEnabled)}
+                ><Repeat2 size={16} /></button>
+              </div>
+              <div className="progress-row">
+                <span>{formatDuration(durationMs * progress / 100)}</span>
+                <input aria-label="Playback position" type="range" min="0" max="100" value={progress} onChange={seek} />
+                <span>{formatDuration(durationMs)}</span>
+              </div>
+            </div>
+            <div className="volume"><Volume2 size={18} /><input aria-label="Volume" type="range" min="0" max="1" step="0.01" value={volume} onChange={(event) => { const nextVolume = Number(event.target.value); setVolume(nextVolume); if (audioRef.current) audioRef.current.volume = nextVolume; }} /></div>
+          </>
+        ) : (
+          <div className="empty-player"><MusicIcon /><span>Choose a track to start listening</span></div>
+        )}
+      </footer>
+
+      {authOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => setAuthOpen(false)}>
+          <form className="auth-modal" onSubmit={submitAuth} onMouseDown={(event) => event.stopPropagation()}>
+            <button type="button" className="modal-close" onClick={() => setAuthOpen(false)}><X size={18} /></button>
+            <span className="brand-mark large"><span /></span>
+            <h2>{authMode === "login" ? "Welcome back" : "Create your space"}</h2>
+            <p>{authMode === "login" ? "Sign in to continue your listening journey." : "Start discovering music shaped around you."}</p>
+            {authMode === "register" && <label>Name<input name="name" required minLength="2" placeholder="Your name" /></label>}
+            <label>Email<input name="email" type="email" required placeholder="you@example.com" /></label>
+            <label>Password<input name="password" type="password" required minLength="8" placeholder="At least 8 characters" /></label>
+            {authError && <div className="form-error">{authError}</div>}
+            <button className="auth-submit" type="submit">{authMode === "login" ? "Sign in" : "Create account"}</button>
+            <button type="button" className="auth-switch" onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}>
+              {authMode === "login" ? "New to MUSEAI? Create an account" : "Already have an account? Sign in"}
+            </button>
+          </form>
+        </div>
+      )}
+      {toast && <button className="toast" onClick={() => setToast("")}>{toast}</button>}
+    </div>
+  );
+}
+
+function TrackCard({ item, liked, onPlay, onLike }) {
+  const { song, score, explanation } = item;
+  return (
+    <article className="track-card">
+      <button className="cover-button" onClick={onPlay} aria-label={`Play ${song.title}`}>
+        <img src={song.cover_url} alt={`${song.title} cover`} />
+        <span className="cover-play"><Play size={18} fill="currentColor" /></span>
+      </button>
+      <div className="track-info">
+        <div><strong>{song.title}</strong><span>{song.artist}</span></div>
+        <button className={liked ? "liked" : ""} onClick={onLike} aria-label="Like track"><Heart size={16} fill={liked ? "currentColor" : "none"} /></button>
+      </div>
+      {explanation?.[0] && <p className="reason">{explanation[0]}</p>}
+    </article>
+  );
+}
+
+function MusicIcon() {
+  return <ListMusic size={22} />;
+}
+
+createRoot(document.getElementById("root")).render(<App />);
