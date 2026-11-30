@@ -15,6 +15,7 @@ import {
   SkipBack,
   SkipForward,
   Sparkles,
+  Upload,
   Users,
   Volume2,
   X,
@@ -52,6 +53,9 @@ function App() {
   const [user, setUser] = useState(() => JSON.parse(localStorage.getItem("museai_user") || "null"));
   const [mood, setMood] = useState(null);
   const [toast, setToast] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [uploadMessage, setUploadMessage] = useState("");
   const audioRef = useRef(null);
 
   const token = localStorage.getItem("museai_token");
@@ -61,8 +65,55 @@ function App() {
   }), [token]);
 
   async function loadCatalog() {
-    const response = await fetch(`${API}/songs?limit=12`);
+    const response = await fetch(`${API}/songs?limit=100`);
     if (response.ok) setCatalog(await response.json());
+  }
+
+  async function uploadLocalMusic(event) {
+    const input = event.currentTarget;
+    const files = Array.from(input.files || []);
+    if (!files.length) return;
+    if (!token) {
+      setAuthOpen(true);
+      setUploadError("Sign in, then select your files again to upload them.");
+      input.value = "";
+      return;
+    }
+
+    setUploading(true);
+    setUploadError("");
+    setUploadMessage("");
+    try {
+      let uploaded = 0;
+      const errors = [];
+      for (const file of files) {
+        const body = new FormData();
+        body.append("file", file);
+        try {
+          const response = await fetch(`${API}/songs/upload`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+            body,
+          });
+          const data = await response.json();
+          if (!response.ok) {
+            errors.push(`${file.name}: ${data.detail || "Upload failed"}`);
+          } else {
+            uploaded += 1;
+          }
+        } catch {
+          errors.push(`${file.name}: Unable to reach the music service`);
+        }
+      }
+      if (uploaded) {
+        setUploadMessage(`${uploaded} track${uploaded === 1 ? "" : "s"} added and analyzed locally.`);
+        await Promise.all([loadCatalog(), loadRecommendations()]);
+      }
+      setUploadError(errors.join(" "));
+    } finally {
+      setUploading(false);
+      input.value = "";
+    }
   }
 
   async function loadRecommendations(selectedMood = mood) {
@@ -476,6 +527,50 @@ function App() {
               ))}
             </div>
           </section>
+        ) : activeNav === "Library" ? (
+          <section className="page local-library">
+            <p className="eyebrow">YOUR LOCAL COLLECTION</p>
+            <h1>Local music library</h1>
+            <p className="library-intro">
+              Upload audio files to this computer's MUSEAI library. Essentia analyzes tempo, RMS energy, and spectral centroid locally; your audio is not sent to an external analysis service.
+            </p>
+            <div className="library-upload-row">
+              <label className={`upload-button ${uploading ? "disabled" : ""}`}>
+                <Upload size={17} />
+                {uploading ? "Analyzing tracks..." : "Choose music files"}
+                <input
+                  type="file"
+                  accept=".mp3,.wav,.flac,.ogg,.m4a,.aac"
+                  multiple
+                  disabled={uploading}
+                  onChange={uploadLocalMusic}
+                />
+              </label>
+              <span>MP3, WAV, FLAC, OGG, M4A, or AAC · up to 100 MB each</span>
+            </div>
+            {!token && <p className="library-hint">Sign in is required to add music to this local library.</p>}
+            {uploadMessage && <p className="upload-success" role="status">{uploadMessage}</p>}
+            {uploadError && <p className="upload-error" role="alert">{uploadError}</p>}
+            {catalog.filter((song) => song.rights_status === "local").length ? (
+              <div className="track-grid local-track-grid">
+                {catalog.filter((song) => song.rights_status === "local").map((song) => (
+                  <TrackCard
+                    key={song.id}
+                    item={{ song, score: 0, explanation: [] }}
+                    liked={liked.includes(song.id)}
+                    onPlay={() => playSong(song)}
+                    onLike={() => toggleLike(song)}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="group-panel local-library-empty">
+                <MusicIcon />
+                <h2>No local tracks yet</h2>
+                <p>Choose audio files above. They will be saved in the backend's local music library folder.</p>
+              </div>
+            )}
+          </section>
         ) : (
           <section className="page">
             <div className="greeting-row">
@@ -621,7 +716,9 @@ function TrackCard({ item, liked, onPlay, onLike }) {
   return (
     <article className="track-card">
       <button className="cover-button" onClick={onPlay} aria-label={`Play ${song.title}`}>
-        <img src={song.cover_url} alt={`${song.title} cover`} />
+        {song.cover_url
+          ? <img src={song.cover_url} alt={`${song.title} cover`} />
+          : <span className="track-art-placeholder"><MusicIcon /></span>}
         <span className="cover-play"><Play size={18} fill="currentColor" /></span>
       </button>
       <div className="track-info">
@@ -629,6 +726,11 @@ function TrackCard({ item, liked, onPlay, onLike }) {
         <button className={liked ? "liked" : ""} onClick={onLike} aria-label="Like track"><Heart size={16} fill={liked ? "currentColor" : "none"} /></button>
       </div>
       {explanation?.[0] && <p className="reason">{explanation[0]}</p>}
+      {song.audio_features && (
+        <p className="reason">
+          {song.audio_features.tempo_bpm} BPM · energy {song.audio_features.rms_energy} · centroid {song.audio_features.spectral_centroid_hz} Hz
+        </p>
+      )}
     </article>
   );
 }

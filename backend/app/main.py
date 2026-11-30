@@ -1,13 +1,19 @@
 import secrets
+import mimetypes
+import re
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from fastapi.responses import FileResponse
+from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 
+from .audio_analysis import AudioAnalysisError, AudioAnalysisUnavailable, analyze_audio_file
 from .database import Base, engine, get_db
 from .models import (
     AudioFeature,
@@ -43,16 +49,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+MUSIC_LIBRARY_DIR = Path(__file__).resolve().parents[1] / "music_library"
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+SUPPORTED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"}
+
 
 @app.on_event("startup")
 def startup() -> None:
     Base.metadata.create_all(bind=engine)
+    migrate_schema()
+    MUSIC_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
     db = next(get_db())
     if db.scalar(select(Song).limit(1)) is None:
         seed_catalog(db)
     else:
         update_legacy_catalog(db)
     db.close()
+
+
+def migrate_schema() -> None:
+    columns = {column["name"] for column in inspect(engine).get_columns("audio_features")}
+    if "spectral_centroid" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE audio_features ADD COLUMN spectral_centroid FLOAT"))
 
 
 LEGACY_TRACK_TITLES = (
@@ -207,6 +226,86 @@ def songs(
     if q:
         stmt = stmt.where(Song.title.ilike(f"%{q}%") | Song.artist.ilike(f"%{q}%"))
     return [song_public(song) for song in db.scalars(stmt.limit(limit))]
+
+
+@app.post("/songs/upload")
+async def upload_song(
+    file: UploadFile = File(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    filename = Path(file.filename or "").name
+    extension = Path(filename).suffix.lower()
+    if extension not in SUPPORTED_AUDIO_EXTENSIONS:
+        await file.close()
+        raise HTTPException(status_code=415, detail="Supported formats: MP3, WAV, FLAC, OGG, M4A, and AAC")
+
+    stored_name = f"{uuid.uuid4().hex}{extension}"
+    stored_path = MUSIC_LIBRARY_DIR / stored_name
+    size = 0
+    saved = False
+    try:
+        MUSIC_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+        with stored_path.open("wb") as destination:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Each audio file must be 100 MB or smaller")
+                destination.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=422, detail="The uploaded file is empty")
+
+        features = analyze_audio_file(stored_path)
+        song = Song(
+            title=(Path(filename).stem.strip() or "Untitled track")[:255],
+            artist="Local upload",
+            duration_ms=int(features["duration_ms"]),
+            language="Unknown",
+            genre="Local",
+            playback_url=f"local:{stored_name}",
+            rights_status="local",
+        )
+        db.add(song)
+        db.flush()
+        db.add(
+            AudioFeature(
+                song_id=song.id,
+                tempo=float(features["tempo"]),
+                energy=float(features["energy"]),
+                valence=0.5,
+                acousticness=0.5,
+                danceability=0.5,
+                spectral_centroid=float(features["spectral_centroid"]),
+                extractor_version="essentia-local-v1",
+            )
+        )
+        db.commit()
+        saved = True
+        db.refresh(song)
+        return song_public(song)
+    except AudioAnalysisUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AudioAnalysisError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+        if not saved:
+            stored_path.unlink(missing_ok=True)
+
+
+@app.get("/songs/{song_id}/audio")
+def song_audio(song_id: int, db: Session = Depends(get_db)) -> FileResponse:
+    song = db.get(Song, song_id)
+    if not song or not song.playback_url.startswith("local:"):
+        raise HTTPException(status_code=404, detail="Local audio file not found")
+
+    stored_name = song.playback_url.removeprefix("local:")
+    if not re.fullmatch(r"[0-9a-f]{32}\.(mp3|wav|flac|ogg|m4a|aac)", stored_name):
+        raise HTTPException(status_code=404, detail="Local audio file not found")
+    file_path = MUSIC_LIBRARY_DIR / stored_name
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Local audio file not found")
+    return FileResponse(file_path, media_type=mimetypes.guess_type(file_path.name)[0] or "application/octet-stream")
 
 
 @app.get("/songs/{song_id}")
@@ -563,6 +662,13 @@ def weekly_wrapped(user: User = Depends(current_user), db: Session = Depends(get
 
 
 def song_public(song: Song) -> dict:
+    local_features = None
+    if song.features and song.features.extractor_version.startswith("essentia"):
+        local_features = {
+            "tempo_bpm": round(song.features.tempo, 1),
+            "rms_energy": round(song.features.energy, 4),
+            "spectral_centroid_hz": round(song.features.spectral_centroid or 0.0, 1),
+        }
     return {
         "id": song.id,
         "title": song.title,
@@ -572,8 +678,9 @@ def song_public(song: Song) -> dict:
         "genre": song.genre,
         "album": song.album,
         "cover_url": song.cover_url,
-        "playback_url": song.playback_url,
+        "playback_url": f"/songs/{song.id}/audio" if song.playback_url.startswith("local:") else song.playback_url,
         "rights_status": song.rights_status,
+        "audio_features": local_features,
     }
 
 

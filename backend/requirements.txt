@@ -8,3 +8,5 @@ PyJWT>=2.10.1
 email-validator>=2.2.0
 httpx>=0.28.1
 pytest>=8.4.0
+essentia==2.1b6.dev1438
+python-multipart>=0.0.20

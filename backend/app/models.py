@@ -52,6 +52,7 @@ class AudioFeature(Base):
     valence: Mapped[float] = mapped_column(Float)
     acousticness: Mapped[float] = mapped_column(Float)
     danceability: Mapped[float] = mapped_column(Float)
+    spectral_centroid: Mapped[float | None] = mapped_column(Float, nullable=True)
     extractor_version: Mapped[str] = mapped_column(String(30), default="demo-v1")
     song: Mapped[Song] = relationship(back_populates="features")
 

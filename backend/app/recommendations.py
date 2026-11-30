@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .models import ListeningEvent, Song, UserPreference, UserSongScore
+from .models import AudioFeature, ListeningEvent, Song, UserPreference, UserSongScore
 
 MOODS = {
     "energetic": {"energy": 0.85, "tempo": 0.75, "valence": 0.75, "acousticness": 0.15},
@@ -24,6 +24,19 @@ def normalize(value: float, values: list[float]) -> float:
     return (value - low) / (high - low) if high > low else 0.5
 
 
+def normalized_feature(feature: AudioFeature | None, key: str, ranges: dict[str, list[float]]) -> float | None:
+    if not feature:
+        return None
+    extractor_version = getattr(feature, "extractor_version", "")
+    if extractor_version.startswith("essentia") and key in ("valence", "acousticness", "danceability"):
+        return None
+    value = getattr(feature, key, None)
+    if value is None:
+        return None
+    bounds = ranges.get(key, [float(value)])
+    return normalize(float(value), bounds)
+
+
 def update_score(db: Session, user_id: int, song_id: int, event_type: str) -> None:
     weight = EVENT_WEIGHTS.get(event_type)
     if weight is None:
@@ -41,6 +54,18 @@ def rank_songs(db: Session, user_id: int | None, limit: int = 10, mood: str | No
     if not songs:
         return []
 
+    feature_keys = ("tempo", "energy", "valence", "acousticness", "danceability", "spectral_centroid")
+    feature_ranges = {
+        key: [
+            float(value)
+            for song in songs
+            if song.features
+            and not (song.features.extractor_version.startswith("essentia") and key in ("valence", "acousticness", "danceability"))
+            and (value := getattr(song.features, key, None)) is not None
+        ]
+        for key in feature_keys
+    }
+
     pref = db.scalar(select(UserPreference).where(UserPreference.user_id == user_id)) if user_id else None
     mood_profile = MOODS.get(mood)
     score_rows = db.scalars(select(UserSongScore).where(UserSongScore.user_id == user_id)) if user_id else []
@@ -52,6 +77,7 @@ def rank_songs(db: Session, user_id: int | None, limit: int = 10, mood: str | No
     for event in db.scalars(select(ListeningEvent).where(ListeningEvent.user_id == user_id)) if user_id else []:
         if event.event_type in ("like", "save", "completed", "replay"):
             liked_ids.add(event.song_id)
+    liked_songs = [db.get(Song, sid) for sid in liked_ids if db.get(Song, sid)]
 
     ranked = []
     for song in songs:
@@ -59,17 +85,29 @@ def rank_songs(db: Session, user_id: int | None, limit: int = 10, mood: str | No
         content = 0.0
         reasons = []
         if features:
-            liked_songs = [db.get(Song, sid) for sid in liked_ids if db.get(Song, sid)]
             if liked_songs:
-                content = max(
-                    1.0 - sum(abs(getattr(features, key) - getattr(s.features, key)) for key in ("energy", "valence", "acousticness", "danceability") if s.features) / 4
-                    for s in liked_songs
-                )
+                similarities = []
+                for liked_song in liked_songs:
+                    if not liked_song.features:
+                        continue
+                    distances = [
+                        abs(left - right)
+                        for key in feature_keys
+                        if (left := normalized_feature(features, key, feature_ranges)) is not None
+                        and (right := normalized_feature(liked_song.features, key, feature_ranges)) is not None
+                    ]
+                    if distances:
+                        similarities.append(1.0 - sum(distances) / len(distances))
+                content = max(similarities, default=0.0)
                 reasons.append("Similar to tracks you liked")
 
             if mood_profile:
-                mood_distance = sum(abs(getattr(features, key) - mood_profile[key]) for key in mood_profile) / len(mood_profile)
-                mood_score = max(0.0, 1.0 - mood_distance)
+                mood_distances = [
+                    abs(value - mood_profile[key])
+                    for key in mood_profile
+                    if (value := normalized_feature(features, key, feature_ranges)) is not None
+                ]
+                mood_score = max(0.0, 1.0 - sum(mood_distances) / len(mood_distances)) if mood_distances else 0.0
             else:
                 mood_score = 0.0
         else:
@@ -108,8 +146,19 @@ def rank_songs(db: Session, user_id: int | None, limit: int = 10, mood: str | No
                 "genre": song.genre,
                 "album": song.album,
                 "cover_url": song.cover_url,
-                "playback_url": song.playback_url,
+                "playback_url": (
+                    f"/songs/{song.id}/audio" if song.playback_url.startswith("local:") else song.playback_url
+                ),
                 "rights_status": song.rights_status,
+                "audio_features": (
+                    {
+                        "tempo_bpm": round(song.features.tempo, 1),
+                        "rms_energy": round(song.features.energy, 4),
+                        "spectral_centroid_hz": round(song.features.spectral_centroid or 0.0, 1),
+                    }
+                    if song.features and song.features.extractor_version.startswith("essentia")
+                    else None
+                ),
             },
             "score": round(score, 4),
             "explanation": reasons,

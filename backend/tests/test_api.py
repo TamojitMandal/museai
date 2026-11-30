@@ -1,8 +1,12 @@
+import uuid
+
 from fastapi.testclient import TestClient
 
 from app.database import Base, SessionLocal, engine
+import app.main as main_module
 from app.main import app, update_legacy_catalog
-from app.models import AudioFeature, Song
+from app.models import AudioFeature, Song, User, UserPreference
+from app.recommendations import rank_songs
 
 
 client = TestClient(app)
@@ -122,3 +126,114 @@ def test_demo_group_recommends_a_song_for_one_member():
         headers=other_headers,
     )
     assert forbidden.status_code == 403
+
+
+def test_local_upload_is_saved_and_served_with_essentia_features(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "MUSIC_LIBRARY_DIR", tmp_path)
+    monkeypatch.setattr(
+        main_module,
+        "analyze_audio_file",
+        lambda path: {
+            "duration_ms": 12000,
+            "tempo": 96.5,
+            "energy": 0.24,
+            "spectral_centroid": 1240.0,
+        },
+    )
+    email = f"local-upload-{uuid.uuid4().hex}@example.com"
+    registration = client.post(
+        "/auth/register",
+        json={"display_name": "Local Listener", "email": email, "password": "strong-password"},
+    )
+    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+    song_id = None
+
+    try:
+        response = client.post(
+            "/songs/upload",
+            headers=headers,
+            files={"file": ("Night Drive.wav", b"local audio bytes", "audio/wav")},
+        )
+        if response.status_code == 200:
+            song_id = response.json()["id"]
+        assert response.status_code == 200
+        song = response.json()
+        assert song["title"] == "Night Drive"
+        assert song["rights_status"] == "local"
+        assert song["playback_url"] == f"/songs/{song['id']}/audio"
+        assert song["audio_features"] == {
+            "tempo_bpm": 96.5,
+            "rms_energy": 0.24,
+            "spectral_centroid_hz": 1240.0,
+        }
+        stored_files = list(tmp_path.iterdir())
+        assert len(stored_files) == 1
+        assert stored_files[0].read_bytes() == b"local audio bytes"
+
+        playback = client.get(song["playback_url"])
+        assert playback.status_code == 200
+        assert playback.content == b"local audio bytes"
+    finally:
+        if song_id is not None:
+            db = SessionLocal()
+            song = db.get(Song, song_id)
+            if song:
+                db.delete(song)
+                db.commit()
+            db.close()
+
+
+def test_recommendations_compare_extracted_tempo_energy_and_spectrum():
+    db = SessionLocal()
+    user = User(
+        display_name="Feature Listener",
+        email=f"feature-{uuid.uuid4().hex}@example.com",
+        password_hash="unused",
+    )
+    tracks = []
+    try:
+        db.add(user)
+        db.flush()
+        values = (
+            ("Liked reference", 104.0, 0.55, 1020.0),
+            ("Similar rhythm", 106.0, 0.56, 1100.0),
+            ("Different sound", 220.0, 0.95, 9000.0),
+        )
+        for title, tempo, energy, spectral_centroid in values:
+            song = Song(
+                title=title,
+                artist="Local upload",
+                duration_ms=180000,
+                language="Unknown",
+                genre="Local",
+                playback_url=f"local:{uuid.uuid4().hex}.wav",
+                rights_status="local",
+            )
+            db.add(song)
+            db.flush()
+            db.add(
+                AudioFeature(
+                    song_id=song.id,
+                    tempo=tempo,
+                    energy=energy,
+                    valence=0.5,
+                    acousticness=0.5,
+                    danceability=0.5,
+                    spectral_centroid=spectral_centroid,
+                    extractor_version="essentia-local-v1",
+                )
+            )
+            tracks.append(song)
+        db.add(UserPreference(user_id=user.id, favorite_song_ids=[tracks[0].id]))
+        db.commit()
+
+        results = rank_songs(db, user.id, limit=50)
+        scores = {item["song"]["title"]: item["score"] for item in results}
+        assert scores["Similar rhythm"] > scores["Different sound"]
+    finally:
+        for song in tracks:
+            db.delete(song)
+        if user.id:
+            db.delete(user)
+        db.commit()
+        db.close()

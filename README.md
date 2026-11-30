@@ -57,6 +57,12 @@ The demo catalog streams twelve Chopin piano recordings from Wikimedia Commons. 
 
 Sign in, open **Groups**, and create a demo group to add four sample listeners to your account. Each sample listener has a different listening history. Select any member as the recipient to recommend one song they have not heard yet, using the other members' positive listening signals. Only group members can view recommendations for that group.
 
+### Local music library
+
+Sign in, open **Library**, and choose MP3, WAV, FLAC, OGG, M4A, or AAC files (up to 100 MB each). The backend stores them in `backend/music_library/` and serves them from the local app. Essentia analyzes tempo, RMS energy, and spectral centroid on the same computer; those features are used to compare tracks for recommendations. Audio files are not sent to an external analysis service.
+
+Essentia is installed in the backend virtual environment by `pip install -r requirements.txt`. The Python package is licensed under AGPL-3.0-only; review its terms before distributing this application or exposing it as a network service.
+
 ## Environment
 
 The backend accepts these optional environment variables:
