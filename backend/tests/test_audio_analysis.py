@@ -28,3 +28,6 @@ def test_essentia_extracts_tempo_energy_and_spectral_centroid(tmp_path):
     assert 0 < features["tempo"] < 300
     assert 0.1 < features["energy"] < 0.4
     assert 400 < features["spectral_centroid"] < 480
+    assert features["spectral_bandwidth"] > 0
+    assert len(features["mfcc"]) == 13
+    assert len(features["chroma"]) == 12

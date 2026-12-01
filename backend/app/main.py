@@ -3,8 +3,9 @@ import mimetypes
 import re
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import jwt
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from .audio_analysis import AudioAnalysisError, AudioAnalysisUnavailable, analyze_audio_file
 from .database import Base, engine, get_db
+from .evaluation import evaluate_recommenders
 from .models import (
     AudioFeature,
     Group,
@@ -27,9 +29,17 @@ from .models import (
     UserPreference,
     UserSongScore,
 )
-from .recommendations import rank_songs, update_score
+from .recommendations import (
+    EVENT_WEIGHTS,
+    interaction_matrix,
+    interaction_matrix_from_events,
+    rank_songs,
+    user_preference_profile,
+    user_similarities,
+)
 from .schemas import (
     FeedbackRequest,
+    ExperimentRequest,
     GroupRequest,
     LoginRequest,
     OnboardingRequest,
@@ -68,10 +78,22 @@ def startup() -> None:
 
 
 def migrate_schema() -> None:
-    columns = {column["name"] for column in inspect(engine).get_columns("audio_features")}
-    if "spectral_centroid" not in columns:
-        with engine.begin() as connection:
-            connection.execute(text("ALTER TABLE audio_features ADD COLUMN spectral_centroid FLOAT"))
+    additions_by_table = {
+        "audio_features": {
+            "spectral_centroid": "FLOAT",
+            "spectral_bandwidth": "FLOAT",
+            "mfcc": "JSON",
+            "chroma": "JSON",
+        },
+        "user_preferences": {"favorite_artists": "JSON"},
+    }
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        for table, additions in additions_by_table.items():
+            columns = {column["name"] for column in inspector.get_columns(table)}
+            for name, column_type in additions.items():
+                if name not in columns:
+                    connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"))
 
 
 LEGACY_TRACK_TITLES = (
@@ -276,6 +298,13 @@ async def upload_song(
                 acousticness=0.5,
                 danceability=0.5,
                 spectral_centroid=float(features["spectral_centroid"]),
+                spectral_bandwidth=(
+                    float(features["spectral_bandwidth"])
+                    if features.get("spectral_bandwidth") is not None
+                    else None
+                ),
+                mfcc=features.get("mfcc"),
+                chroma=features.get("chroma"),
                 extractor_version="essentia-local-v1",
             )
         )
@@ -321,6 +350,7 @@ def save_onboarding(payload: OnboardingRequest, user: User = Depends(current_use
     pref = db.scalar(select(UserPreference).where(UserPreference.user_id == user.id))
     pref.preferred_languages = payload.preferred_languages
     pref.favorite_genres = payload.favorite_genres
+    pref.favorite_artists = payload.favorite_artists
     pref.favorite_song_ids = payload.favorite_song_ids
     pref.onboarding_complete = True
     db.commit()
@@ -351,18 +381,415 @@ def recommendations(
     limit: int = Query(default=10, ge=1, le=50),
     mood: str | None = None,
     language: str | None = None,
+    content_weight: float = Query(default=0.6, ge=0.0, le=1.0),
+    collaborative_weight: float = Query(default=0.4, ge=0.0, le=1.0),
     user: User | None = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    return rank_songs(db, user.id if user else None, limit, mood, language)
+    if content_weight + collaborative_weight == 0:
+        raise HTTPException(status_code=422, detail="At least one recommendation weight must be positive")
+    return rank_songs(
+        db, user.id if user else None, limit, mood, language,
+        content_weight, collaborative_weight,
+    )
+
+
+@app.get("/recommendations/individual")
+def individual_recommendations(
+    limit: int = Query(default=10, ge=1, le=50),
+    mood: str | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    return rank_songs(db, user.id, limit, mood, content_weight=1.0, collaborative_weight=0.0)
+
+
+@app.get("/recommendations/collaborative")
+def collaborative_recommendations(
+    limit: int = Query(default=10, ge=1, le=50),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    return rank_songs(db, user.id, limit, content_weight=0.0, collaborative_weight=1.0)
+
+
+@app.get("/recommendations/item-based")
+def item_based_recommendations(
+    limit: int = Query(default=10, ge=1, le=50),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    return rank_songs(
+        db, user.id, limit, content_weight=0.0, collaborative_weight=1.0,
+        collaborative_mode="item",
+    )
+
+
+@app.get("/analytics/listening")
+def listening_analytics(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    events = list(
+        db.scalars(
+            select(ListeningEvent)
+            .where(ListeningEvent.user_id == user.id)
+            .order_by(ListeningEvent.occurred_at)
+        )
+    )
+    played_events = [event for event in events if event.event_type in ("play", "completed", "replay")]
+    positive = sum(event.event_type in ("like", "save") for event in events)
+    negative = sum(event.event_type in ("dislike", "skip") for event in events)
+    skips = sum(event.event_type == "skip" for event in events)
+    completions = [
+        min(1.0, event.played_ms / max(event.song.duration_ms, 1))
+        for event in events
+        if event.event_type in ("play", "pause", "completed", "replay", "skip")
+        if event.song and event.played_ms > 0
+    ]
+    artists, genres, languages, event_types = Counter(), Counter(), Counter(), Counter()
+    days, hours, songs_played = Counter(), Counter(), Counter()
+    daily, weekly, monthly = Counter(), Counter(), Counter()
+    for event in events:
+        event_types[event.event_type] += 1
+        song = event.song or db.get(Song, event.song_id)
+        if song and event.event_type in ("play", "pause", "completed", "replay", "skip"):
+            artists[song.artist] += 1
+            genres[song.genre] += 1
+            languages[song.language] += 1
+        days[event.occurred_at.strftime("%a")] += 1
+        hours[event.occurred_at.hour] += 1
+        daily[event.occurred_at.date().isoformat()] += 1
+        weekly[event.occurred_at.strftime("%G-W%V")] += 1
+        monthly[event.occurred_at.strftime("%Y-%m")] += 1
+        if event.event_type in ("play", "completed", "replay"):
+            songs_played[event.song_id] += 1
+    return {
+        "total_songs_played": len(played_events),
+        "total_listening_ms": sum(event.played_ms for event in events),
+        "unique_songs_listened": len({event.song_id for event in played_events}),
+        "likes": sum(event.event_type in ("like", "save") for event in events),
+        "dislikes": sum(event.event_type == "dislike" for event in events),
+        "replays": sum(event.event_type == "replay" for event in events),
+        "skip_rate": round(skips / max(len(played_events), 1), 4),
+        "average_completion": round(sum(completions) / len(completions), 4) if completions else None,
+        "top_artists": [{"name": name, "count": count} for name, count in artists.most_common(5)],
+        "top_genres": [{"name": name, "count": count} for name, count in genres.most_common(5)],
+        "preferred_languages": [{"name": name, "count": count} for name, count in languages.most_common(5)],
+        "activity_by_day": [{"day": day, "count": days.get(day, 0)} for day in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")],
+        "activity_by_hour": [{"hour": hour, "count": hours.get(hour, 0)} for hour in range(24)],
+        "daily_trend": [{"date": date, "count": count} for date, count in sorted(daily.items())[-30:]],
+        "weekly_trend": [{"week": period, "count": count} for period, count in sorted(weekly.items())[-12:]],
+        "monthly_trend": [{"month": period, "count": count} for period, count in sorted(monthly.items())[-12:]],
+        "event_count": len(events),
+        "engagement": {"positive": positive, "negative": negative},
+        "event_type_distribution": [
+            {"name": name, "count": count} for name, count in event_types.most_common(8)
+        ],
+    }
+
+
+@app.get("/analytics/profile")
+def recommendation_profile(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    return {
+        "audio_features": user_preference_profile(db, user.id),
+        "source": "database listening events and onboarding preferences",
+    }
+
+
+@app.get("/analytics/collaborative")
+def collaborative_analytics(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    matrix, consumed = interaction_matrix(db)
+    peers = user_similarities(matrix, user.id)[:10]
+    own_songs = consumed.get(user.id, set())
+    own_events = list(db.scalars(select(ListeningEvent).where(ListeningEvent.user_id == user.id)))
+    own_artists = {event.song.artist for event in own_events if event.song}
+    own_genres = {event.song.genre for event in own_events if event.song}
+    users = []
+    similarity_heatmap = [{"label": "You", "values": [1.0] + [score for _, score, _ in peers]}]
+    for index, (peer_id, similarity, common_count) in enumerate(peers, start=1):
+        peer_events = list(db.scalars(select(ListeningEvent).where(ListeningEvent.user_id == peer_id)))
+        peer_songs = {
+            song.id: song
+            for event in peer_events
+            if (song := event.song)
+        }
+        shared_artists = sorted(own_artists & {song.artist for song in peer_songs.values()})
+        shared_genres = sorted(own_genres & {song.genre for song in peer_songs.values()})
+        candidates = sum(
+            1 for song_id, affinity in matrix.get(peer_id, {}).items()
+            if affinity > 0 and song_id not in own_songs
+        )
+        values = [similarity]
+        for other_id, _, _ in peers:
+            if other_id == peer_id:
+                values.append(1.0)
+            else:
+                values.append(next(
+                    (score for candidate_id, score, _ in user_similarities(matrix, peer_id) if candidate_id == other_id),
+                    0.0,
+                ))
+        users.append({
+            "label": f"Listener {index}",
+            "similarity": round(similarity, 4),
+            "common_songs": common_count,
+            "shared_genres": shared_genres,
+            "shared_artists": shared_artists,
+            "recommendation_candidates": candidates,
+        })
+        similarity_heatmap.append({"label": f"Listener {index}", "values": values})
+
+    personal = rank_songs(db, user.id, limit=20)
+    influence = []
+    for item in personal:
+        song_id = item["song"]["id"]
+        contributions = []
+        for index, (peer_id, similarity, _) in enumerate(peers, start=1):
+            affinity = matrix.get(peer_id, {}).get(song_id, 0.0)
+            if affinity > 0:
+                contributions.append({
+                    "neighbor": f"Listener {index}",
+                    "similarity": round(similarity, 4),
+                    "affinity": round(affinity, 4),
+                    "collaborative_contribution": round(similarity * min(1.0, affinity / 3.0), 4),
+                })
+        influence.append({
+            "song": item["song"],
+            "score": item["score"],
+            "path": ["You", "Shared listening preferences", "Similar listeners", item["song"]["title"]],
+            "neighbors": contributions,
+        })
+    own_interactions = [
+        {"song_id": song_id, "title": song.title, "affinity": round(affinity, 4)}
+        for song_id, affinity in matrix.get(user.id, {}).items()
+        if (song := db.get(Song, song_id))
+    ]
+    return {
+        "similar_users": users,
+        "similarity_heatmap": similarity_heatmap,
+        "own_interaction_matrix": own_interactions,
+        "influence": influence,
+        "privacy": "Peer identities and private listening histories are not exposed.",
+    }
+
+
+@app.get("/analytics/evaluation")
+def recommendation_evaluation(_user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    song_count = len(list(db.scalars(select(Song.id).where(Song.enabled.is_(True)))))
+    real_users = list(db.scalars(select(User.id).where(~User.email.endswith(".invalid"))))
+    synthetic_users = len(list(db.scalars(select(User.id).where(User.email.endswith(".invalid")))))
+    real_events = list(
+        db.scalars(
+            select(ListeningEvent.id)
+            .join(User, User.id == ListeningEvent.user_id)
+            .where(
+                ListeningEvent.source != "synthetic_demo",
+                ~User.email.endswith(".invalid"),
+            )
+        )
+    )
+    synthetic_events = len(
+        list(db.scalars(select(ListeningEvent.id).where(ListeningEvent.source == "synthetic_demo")))
+    )
+    active_user_count = len({
+        user_id for user_id in db.scalars(
+            select(ListeningEvent.user_id)
+            .join(User, User.id == ListeningEvent.user_id)
+            .where(
+                ListeningEvent.source != "synthetic_demo",
+                ~User.email.endswith(".invalid"),
+            )
+            .distinct()
+        )
+    })
+    matrix, _ = interaction_matrix(db)
+    observed_cells = sum(len(items) for items in matrix.values())
+    possible_cells = max(1, len(real_users) * song_count)
+    evaluation = evaluate_recommenders(db)
+    return {
+        **evaluation,
+        "dataset": {
+            "users": len(real_users),
+            "active_users": active_user_count,
+            "songs": song_count,
+            "interaction_events": len(real_events),
+            "matrix_sparsity": round(1 - observed_cells / possible_cells, 6),
+            "synthetic_users": synthetic_users,
+            "synthetic_events": synthetic_events,
+        },
+        "model_version": "museai-hybrid-v2",
+        "last_model_update": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/experiments/simulate")
+def simulate_recommendation_experiment(
+    payload: ExperimentRequest,
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    if payload.content_weight + payload.collaborative_weight == 0:
+        raise HTTPException(status_code=422, detail="At least one model weight must be positive")
+    total_weight = payload.content_weight + payload.collaborative_weight
+    content_weight = payload.content_weight / total_weight
+    collaborative_weight = payload.collaborative_weight / total_weight
+    identifiers = [synthetic_user.id for synthetic_user in payload.users]
+    if len(set(identifiers)) != len(identifiers):
+        raise HTTPException(status_code=422, detail="Synthetic user IDs must be unique")
+    if payload.target_user_id not in identifiers:
+        raise HTTPException(status_code=422, detail="Target user must be one of the synthetic users")
+
+    requested_song_ids = {
+        song_id
+        for synthetic_user in payload.users
+        for song_id in (
+            synthetic_user.favorite_song_ids
+            + [interaction.song_id for interaction in synthetic_user.interactions]
+        )
+    }
+    catalog = list(db.scalars(select(Song).where(Song.enabled.is_(True))))
+    catalog_by_id = {song.id: song for song in catalog}
+    unavailable_ids = requested_song_ids - catalog_by_id.keys()
+    if unavailable_ids:
+        raise HTTPException(status_code=404, detail="One or more experiment songs are unavailable")
+
+    synthetic_user_ids = {
+        synthetic_user.id: -(index + 1)
+        for index, synthetic_user in enumerate(payload.users)
+    }
+    synthetic_events = []
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for synthetic_user in payload.users:
+        synthetic_id = synthetic_user_ids[synthetic_user.id]
+        for index, interaction in enumerate(synthetic_user.interactions):
+            synthetic_events.append(SimpleNamespace(
+                user_id=synthetic_id,
+                song_id=interaction.song_id,
+                event_type=interaction.event_type,
+                played_ms=interaction.played_ms,
+                occurred_at=now - timedelta(seconds=index),
+            ))
+    matrix, _ = interaction_matrix_from_events(synthetic_events, catalog_by_id)
+    target_user = next(
+        synthetic_user for synthetic_user in payload.users
+        if synthetic_user.id == payload.target_user_id
+    )
+    target_numeric_id = synthetic_user_ids[target_user.id]
+    target_events = [
+        event for event in synthetic_events if event.user_id == target_numeric_id
+    ]
+    target_preferences = {
+        "favorite_genres": target_user.favorite_genres,
+        "favorite_artists": target_user.favorite_artists,
+        "preferred_languages": target_user.preferred_languages,
+        "favorite_song_ids": target_user.favorite_song_ids,
+    }
+    options = {
+        "interaction_override": matrix,
+        "events_override": target_events,
+        "preferences_override": target_preferences,
+    }
+    individual = rank_songs(
+        db, target_numeric_id, limit=10, content_weight=1, collaborative_weight=0,
+        **options,
+    )
+    collaborative_results = rank_songs(
+        db, target_numeric_id, limit=10, content_weight=0, collaborative_weight=1,
+        **options,
+    )
+    item_based = rank_songs(
+        db, target_numeric_id, limit=10, content_weight=0, collaborative_weight=1,
+        collaborative_mode="item", **options,
+    )
+    hybrid = rank_songs(
+        db, target_numeric_id, limit=10,
+        content_weight=content_weight,
+        collaborative_weight=collaborative_weight,
+        **options,
+    )
+    names = {
+        synthetic_user_ids[item.id]: item.display_name
+        for item in payload.users
+    }
+    similarities = [
+        {
+            "user": names[peer_id],
+            "similarity": round(score, 4),
+            "common_songs": common_count,
+        }
+        for peer_id, score, common_count in user_similarities(matrix, target_numeric_id)
+    ]
+    observed_song_ids = sorted({
+        song_id
+        for interactions in matrix.values()
+        for song_id in interactions
+    })
+    interaction_table = [
+        {
+            "user": synthetic_user.display_name,
+            "interactions": [
+                {
+                    "song_id": song_id,
+                    "title": catalog_by_id[song_id].title,
+                    "affinity": round(matrix.get(synthetic_user_ids[synthetic_user.id], {}).get(song_id, 0.0), 4),
+                }
+                for song_id in observed_song_ids
+            ],
+        }
+        for synthetic_user in payload.users
+    ]
+    return {
+        "classification": "SYNTHETIC EXPERIMENT DATA — isolated from real listener events and not persisted",
+        "target_user": target_user.display_name,
+        "users": [
+            {
+                "id": synthetic_user.id,
+                "display_name": synthetic_user.display_name,
+                "favorite_genres": synthetic_user.favorite_genres,
+                "favorite_artists": synthetic_user.favorite_artists,
+                "preferred_languages": synthetic_user.preferred_languages,
+                "interaction_count": len(synthetic_user.interactions),
+            }
+            for synthetic_user in payload.users
+        ],
+        "interaction_matrix": interaction_table,
+        "similar_users": similarities,
+        "recommendations": {
+            "individual": individual,
+            "user_based": collaborative_results,
+            "item_based": item_based,
+            "hybrid": hybrid,
+        },
+        "calculation": {
+            "event_weights": {
+                **EVENT_WEIGHTS,
+                "play/pause": "2 × observed completion fraction",
+            },
+            "time_decay": "exp(-age_days / 90)",
+            "similarity": "cosine similarity over normalized user-song interaction vectors",
+            "hybrid": (
+                f"{content_weight:.2f} × content + "
+                f"{collaborative_weight:.2f} × user-based collaborative"
+            ),
+            "repetition_cap": "Three same-type events per user/song",
+        },
+    }
 
 
 @app.get("/recommendations/{recommendation_id}/explanation")
-def recommendation_explanation(recommendation_id: int, db: Session = Depends(get_db)) -> dict:
-    song = db.get(Song, recommendation_id)
-    if not song:
+def recommendation_explanation(
+    recommendation_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    recommendation = next(
+        (item for item in rank_songs(db, user.id, limit=50) if item["song"]["id"] == recommendation_id),
+        None,
+    )
+    if not recommendation:
         raise HTTPException(status_code=404, detail="Recommendation not found")
-    return {"song_id": recommendation_id, "explanation": ["Matches your preferred genre", "Ranked from actual taste and mood signals"]}
+    return {
+        "song_id": recommendation_id,
+        "explanation": recommendation["explanation"],
+        "score_breakdown": recommendation["score_breakdown"],
+    }
 
 
 @app.post("/mood/recommend")
@@ -377,7 +804,6 @@ def feedback(payload: FeedbackRequest, user: User = Depends(current_user), db: S
     if not db.get(Song, payload.song_id):
         raise HTTPException(status_code=404, detail="Song not found")
     db.add(ListeningEvent(user_id=user.id, song_id=payload.song_id, event_type=payload.event_type, played_ms=payload.played_ms))
-    update_score(db, user.id, payload.song_id, payload.event_type)
     db.commit()
     return {"recorded": True}
 
@@ -399,6 +825,13 @@ def create_playlist(payload: PlaylistRequest, user: User = Depends(current_user)
     for position, song_id in enumerate(payload.song_ids):
         if db.get(Song, song_id):
             db.add(PlaylistSong(playlist_id=playlist.id, song_id=song_id, position=position))
+            db.add(ListeningEvent(
+                user_id=user.id,
+                song_id=song_id,
+                event_type="playlist_add",
+                played_ms=0,
+                source="playlist",
+            ))
     db.commit()
     db.refresh(playlist)
     return {"id": playlist.id, "name": playlist.name, "visibility": playlist.visibility}
@@ -451,6 +884,7 @@ def ensure_demo_listeners(db: Session) -> list[User]:
                         song_id=song.id,
                         event_type="like" if position == 0 else "completed",
                         played_ms=song.duration_ms,
+                        source="synthetic_demo",
                     )
                 )
                 db.add(

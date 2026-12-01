@@ -17,6 +17,8 @@ export default defineConfig({
       "/discovery": "http://127.0.0.1:8000",
       "/wrapped": "http://127.0.0.1:8000",
       "/profile": "http://127.0.0.1:8000",
+      "/analytics": "http://127.0.0.1:8000",
+      "/experiments": "http://127.0.0.1:8000",
     },
   },
 });

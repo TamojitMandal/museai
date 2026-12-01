@@ -53,6 +53,9 @@ class AudioFeature(Base):
     acousticness: Mapped[float] = mapped_column(Float)
     danceability: Mapped[float] = mapped_column(Float)
     spectral_centroid: Mapped[float | None] = mapped_column(Float, nullable=True)
+    spectral_bandwidth: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mfcc: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
+    chroma: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
     extractor_version: Mapped[str] = mapped_column(String(30), default="demo-v1")
     song: Mapped[Song] = relationship(back_populates="features")
 
@@ -62,6 +65,7 @@ class UserPreference(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     preferred_languages: Mapped[list[str] | None] = mapped_column(JSON, default=list)
     favorite_genres: Mapped[list[str] | None] = mapped_column(JSON, default=list)
+    favorite_artists: Mapped[list[str] | None] = mapped_column(JSON, default=list)
     favorite_song_ids: Mapped[list[int] | None] = mapped_column(JSON, default=list)
     onboarding_complete: Mapped[bool] = mapped_column(Boolean, default=False)
     collection_consent: Mapped[bool] = mapped_column(Boolean, default=True)
